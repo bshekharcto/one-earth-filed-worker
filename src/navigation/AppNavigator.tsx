@@ -21,7 +21,7 @@ import { PlaybackScreen } from '../screens/supervisor/PlaybackScreen';
 // the screens and their navigation entries are left intact so nothing else
 // needs to change.
 const SHOW_VEHICLES_TAB = true;
-const SHOW_D2D_TAB = false;
+const SHOW_D2D_TAB = true;
 
 const Tab = createBottomTabNavigator();
 
