@@ -1,15 +1,16 @@
 ﻿import React, { useEffect, useRef, useState, useCallback } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity,
-  Dimensions, StatusBar, FlatList, Alert, Platform,
+  Dimensions, StatusBar, FlatList, Alert, Platform, AppState,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import MapView, { Marker, Polyline, AnimatedRegion } from 'react-native-maps';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Feather } from '@expo/vector-icons';
 import { Colors, Typography, Spacing, Radius, Shadow, MapStyle, SOLAPUR_CENTER } from '../../constants/theme';
 import { authStore } from '../../stores/authStore';
 import { strings } from '../../i18n/strings';
-import { subscribeAllWorkers } from '../../services/socket';
+import { subscribeAllWorkers, subscribeWorkerOffline, onSocketReconnect } from '../../services/socket';
 import { getLiveRoster, getWorkerTrail } from '../../services/api';
 import { extrapolate } from '../../components/map/DeadReckoningEngine';
 import { WorkerPosition } from '../../types';
@@ -46,6 +47,21 @@ const sanitizeCoords = (lat: number, lng: number, index: number) => {
   return offsets[index % offsets.length];
 };
 
+// "3 min ago" for the panel, "3m" for the map label. Epoch 0 is what the
+// roster uses for a worker who has never sent a fix.
+const formatAgo = (ts: string, t: typeof strings.en, compact = false) => {
+  const then = new Date(ts).getTime();
+  if (!Number.isFinite(then) || then <= 0) return compact ? '' : t.neverSeen;
+  // A phone clock running slightly ahead gives a negative age; treat as now.
+  const min = Math.floor(Math.max(0, Date.now() - then) / 60000);
+  if (min < 1) return compact ? 'now' : t.justNow;
+  if (min < 60) return compact ? `${min}m` : `${min} ${t.minutesAgo}`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return compact ? `${hr}h` : `${hr} ${t.hoursAgo}`;
+  const days = Math.floor(hr / 24);
+  return compact ? `${days}d` : `${days} ${t.daysAgo}`;
+};
+
 export const LiveWorkersScreen: React.FC<{ onLogout?: () => void }> = ({ onLogout }) => {
   const insets = useSafeAreaInsets();
   const [lang, setLang] = useState(authStore.getLang());
@@ -53,7 +69,13 @@ export const LiveWorkersScreen: React.FC<{ onLogout?: () => void }> = ({ onLogou
 
   const mapRef = useRef<MapView>(null);
   const [workers, setWorkers] = useState<Map<string, WorkerPosition>>(new Map());
-  const [selectedWorker, setSelectedWorker] = useState<WorkerPosition | null>(null);
+  // Store the id, not a copy: a copy froze the panel's status and last-seen at
+  // whatever they were when the marker was tapped.
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedWorker = selectedId ? workers.get(selectedId) || null : null;
+  const workersRef = useRef(workers);
+  workersRef.current = workers;
+  const rosterReloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Live breadcrumb per worker, appended on every socket update. Capped so a
   // long shift cannot grow the array without bound.
   const trails = useRef<Map<string, { lat: number; lng: number }[]>>(new Map());
@@ -77,46 +99,106 @@ export const LiveWorkersScreen: React.FC<{ onLogout?: () => void }> = ({ onLogou
   const STALE_MS = 90 * 1000;
 
   const ageMs = (w: WorkerPosition) => Date.now() - new Date(w.timestamp).getTime();
-  const isLive = (w: WorkerPosition) => ageMs(w) < LIVE_WINDOW_MS;
+  // A punched-out worker is offline at once, whatever the age of their last fix.
+  const isLive = (w: WorkerPosition) => w.status !== 'OFF_DUTY' && ageMs(w) < LIVE_WINDOW_MS;
 
+  // Re-render on a slow clock so "last seen" and the live/offline colour keep
+  // up even when no socket event arrives. Liveness is derived from the clock
+  // at render time, so without this a worker whose GPS went quiet stayed green
+  // until some unrelated update happened to re-render the screen.
+  const [, setClock] = useState(0);
   useEffect(() => {
+    const id = setInterval(() => setClock(c => c + 1), 15000);
+    return () => clearInterval(id);
+  }, []);
+
+  // The server roster is the source of truth for who exists and whether they
+  // are on duty. React Navigation keeps this tab mounted, so a fetch on mount
+  // alone went stale for the rest of the session; it is re-run on focus, on
+  // return to the foreground, and after a socket reconnect, since any of
+  // those can mean events were missed.
+  const loadRoster = useCallback(() => {
     getLiveRoster().then((roster: any[]) => {
-      const map = new Map<string, WorkerPosition>();
+      setWorkers(prev => {
+        const map = new Map(prev);
 
-      roster.forEach((s, idx) => {
-        if (s.currentLat && s.currentLng) {
-          const rawLat = Number(s.currentLat);
-          const rawLng = Number(s.currentLng);
-          const { lat, lng } = sanitizeCoords(rawLat, rawLng, idx);
-
-          const pos: WorkerPosition = {
+        roster.forEach((s, idx) => {
+          const existing = map.get(s.id);
+          const identity = {
             staffId: s.id, name: s.name || 'Worker', employeeCode: s.employeeCode || 'SMC-001',
             role: s.role || 'SWEEPER', wardId: s.wardId || 'ward-01',
+            status: s.status,
+          };
+
+          if (s.currentLat == null || s.currentLng == null) {
+            // No stored fix yet (first REST batch not flushed), but the socket
+            // may already have placed them -- still fill in who they are.
+            if (existing) map.set(s.id, { ...existing, ...identity });
+            return;
+          }
+
+          // Was `new Date()` + `status === 'ON_DUTY'`: every worker looked
+          // freshly seen at load (green) and the staleness timer then flipped
+          // them orange 30s later, regardless of whether they had ever sent
+          // GPS. Use the server's real last_seen_at instead.
+          const serverTs = s.lastSeenAt ? new Date(s.lastSeenAt).toISOString() : new Date(0).toISOString();
+
+          // The socket fix can be up to a REST batch (15s) ahead of the
+          // stored one. Keep its position; take everything else from the server.
+          if (existing && new Date(existing.timestamp).getTime() > new Date(serverTs).getTime()) {
+            map.set(s.id, { ...existing, ...identity });
+            return;
+          }
+
+          const { lat, lng } = sanitizeCoords(Number(s.currentLat), Number(s.currentLng), idx);
+          map.set(s.id, {
+            ...identity,
             lat, lng,
             speed: 0, heading: 0, battery: s.batteryPercent ?? -1,
-            // Was `new Date()` + `status === 'ON_DUTY'`: every worker looked
-            // freshly seen at load (green) and the staleness timer then flipped
-            // them orange 30s later, regardless of whether they had ever sent
-            // GPS. Use the server's real last_seen_at instead.
-            timestamp: s.lastSeenAt || new Date(0).toISOString(),
+            timestamp: serverTs,
             isOnline: !!s.isLive, lastSeenMs: 0,
-          };
-          map.set(s.id, pos);
-          markerAnimations.current.set(s.id, new AnimatedRegion({
-            latitude: pos.lat, longitude: pos.lng,
-            latitudeDelta: 0, longitudeDelta: 0,
-          }));
-        }
-      });
-      setWorkers(new Map(map));
-    }).catch(() => {});
+          });
 
+          const anim = markerAnimations.current.get(s.id);
+          if (!anim) {
+            markerAnimations.current.set(s.id, new AnimatedRegion({
+              latitude: lat, longitude: lng,
+              latitudeDelta: 0, longitudeDelta: 0,
+            }));
+          } else {
+            (anim as any).timing({ latitude: lat, longitude: lng, duration: 600, useNativeDriver: false }).start();
+          }
+        });
+
+        return map;
+      });
+    }).catch(() => {});
+  }, []);
+
+  useFocusEffect(useCallback(() => { loadRoster(); }, [loadRoster]));
+
+  useEffect(() => {
     // WebSocket real-time updates
     const unsub = subscribeAllWorkers((pos: WorkerPosition) => {
+      // A worker who punched in after the roster loaded is unknown here and
+      // the position event carries no name or role. Fetch the roster once
+      // shortly after, rather than labelling them "Worker" until next focus.
+      if (!workersRef.current.has(pos.staffId) && !rosterReloadTimer.current) {
+        rosterReloadTimer.current = setTimeout(() => {
+          rosterReloadTimer.current = null;
+          loadRoster();
+        }, 1500);
+      }
+
       setWorkers(prev => {
         const updated = new Map(prev);
         const { lat, lng } = sanitizeCoords(pos.lat, pos.lng, 0);
-        const cleanPos = { ...pos, lat, lng, isOnline: true, lastSeenMs: 0 };
+        // Merge, don't replace: the event only has position fields, so
+        // replacing wiped the name, code and role loaded from the roster.
+        const cleanPos: WorkerPosition = {
+          ...prev.get(pos.staffId), ...pos,
+          lat, lng, isOnline: true, lastSeenMs: 0, isExtrapolated: false, status: 'ON_DUTY',
+        };
         updated.set(pos.staffId, cleanPos);
 
         // Append to the movement trail. Skip points that have not actually
@@ -177,11 +259,39 @@ export const LiveWorkersScreen: React.FC<{ onLogout?: () => void }> = ({ onLogou
       });
     }, 5000);
 
+    // Punch-out: mark offline immediately instead of waiting for the live
+    // window to lapse.
+    const unsubOffline = subscribeWorkerOffline((evt: any) => {
+      if (!evt?.staffId) return;
+      setWorkers(prev => {
+        const w = prev.get(evt.staffId);
+        if (!w) return prev;
+        // Last seen is the later of the stored fix and the last socket fix.
+        const lastSeen = evt.lastSeenAt && new Date(evt.lastSeenAt).getTime() > new Date(w.timestamp).getTime()
+          ? evt.lastSeenAt
+          : w.timestamp;
+        const updated = new Map(prev);
+        updated.set(evt.staffId, {
+          ...w, status: 'OFF_DUTY', isOnline: false, speed: 0, isExtrapolated: false, timestamp: lastSeen,
+        });
+        return updated;
+      });
+    });
+
+    const unsubReconnect = onSocketReconnect(loadRoster);
+    const appStateSub = AppState.addEventListener('change', state => {
+      if (state === 'active') loadRoster();
+    });
+
     return () => {
       unsub();
+      unsubOffline();
+      unsubReconnect();
+      appStateSub.remove();
       if (extrapolationTimer.current) clearInterval(extrapolationTimer.current);
+      if (rosterReloadTimer.current) clearTimeout(rosterReloadTimer.current);
     };
-  }, []);
+  }, [loadRoster]);
 
   const roles = ['ALL', 'SWEEPER', 'D2D_VERIFIER', 'MUKADAM_SUPERVISOR', 'SANITATION_INSPECTOR'];
   const roleLabel = (r: string) => ({ ALL: 'All', SWEEPER: 'Sweeper', D2D_VERIFIER: 'D2D', MUKADAM_SUPERVISOR: 'Mukadam', SANITATION_INSPECTOR: 'Inspector' }[r] || r);
@@ -201,7 +311,7 @@ export const LiveWorkersScreen: React.FC<{ onLogout?: () => void }> = ({ onLogou
   }, [filterRole]);
 
   const onMarkerPress = (w: WorkerPosition) => {
-    setSelectedWorker(w);
+    setSelectedId(w.staffId);
     mapRef.current?.animateToRegion({
       latitude: w.lat, longitude: w.lng,
       latitudeDelta: 0.004, longitudeDelta: 0.004,
@@ -218,8 +328,8 @@ export const LiveWorkersScreen: React.FC<{ onLogout?: () => void }> = ({ onLogou
   // History (already walked) + live breadcrumb (since screen open), de-duped
   // at the join so the two segments form one continuous line.
   const selectedTrail = React.useMemo(() => {
-    if (!selectedWorker) return [];
-    const live = trails.current.get(selectedWorker.staffId) || [];
+    if (!selectedId) return [];
+    const live = trails.current.get(selectedId) || [];
     const merged = [...historyTrail, ...live];
     const out: { lat: number; lng: number }[] = [];
     for (const p of merged) {
@@ -227,7 +337,7 @@ export const LiveWorkersScreen: React.FC<{ onLogout?: () => void }> = ({ onLogou
       if (!prev || Math.abs(prev.lat - p.lat) > 1e-7 || Math.abs(prev.lng - p.lng) > 1e-7) out.push(p);
     }
     return out;
-  }, [selectedWorker, historyTrail, trailVersion]);
+  }, [selectedId, historyTrail, trailVersion]);
 
   const markerColor = (w: WorkerPosition) => {
     if (!isLive(w)) return Colors.markerOffline;
@@ -298,7 +408,10 @@ export const LiveWorkersScreen: React.FC<{ onLogout?: () => void }> = ({ onLogou
                 {w.isExtrapolated && <View style={styles.estimatedDot} />}
               </View>
               <View style={[styles.markerLabel, { backgroundColor: markerColor(w) }]}>
-                <Text style={styles.markerLabelText}>{getFirstName(w.name)}</Text>
+                <Text style={styles.markerLabelText}>
+                  {getFirstName(w.name)}
+                  {!isLive(w) && formatAgo(w.timestamp, t, true) ? ` · ${formatAgo(w.timestamp, t, true)}` : ''}
+                </Text>
               </View>
             </Marker.Animated>
           );
@@ -309,7 +422,7 @@ export const LiveWorkersScreen: React.FC<{ onLogout?: () => void }> = ({ onLogou
       <View style={styles.topBar}>
         <View style={styles.countBadge}>
           <Feather name="users" size={14} color={Colors.primary} style={{ marginRight: 6 }} />
-          <Text style={styles.countText}>{visibleWorkers.filter(w => isLive(w)).length} Live</Text>
+          <Text style={styles.countText}>{visibleWorkers.filter(w => isLive(w)).length} {t.live}</Text>
         </View>
 
         <TouchableOpacity
@@ -344,7 +457,7 @@ export const LiveWorkersScreen: React.FC<{ onLogout?: () => void }> = ({ onLogou
         <View style={styles.workerPanel}>
           <View style={styles.workerPanelRow}>
             <Text style={styles.workerPanelName}>{selectedWorker.name || 'Worker'}</Text>
-            <TouchableOpacity onPress={() => setSelectedWorker(null)}>
+            <TouchableOpacity onPress={() => setSelectedId(null)}>
               <Feather name="x" size={20} color={Colors.textSecondary} />
             </TouchableOpacity>
           </View>
@@ -354,9 +467,12 @@ export const LiveWorkersScreen: React.FC<{ onLogout?: () => void }> = ({ onLogou
               🔋 {selectedWorker.battery >= 0 ? `${selectedWorker.battery}%` : '--'}
             </Text>
             <Text style={styles.workerPanelStat}>
-              {isLive(selectedWorker) ? '🟢 Live' : '🔴 Offline'}
+              {isLive(selectedWorker) ? `🟢 ${t.live}` : `🔴 ${t.offline}`}
             </Text>
           </View>
+          <Text style={styles.workerPanelLastSeen}>
+            {t.lastSeen}: {formatAgo(selectedWorker.timestamp, t)}
+          </Text>
         </View>
       )}
 
@@ -420,4 +536,5 @@ const styles = StyleSheet.create({
   workerPanelRole: { fontSize: Typography.size.xs, color: Colors.textSecondary, marginTop: 2 },
   workerPanelStats: { flexDirection: 'row', gap: 12, marginTop: 8 },
   workerPanelStat: { fontSize: Typography.size.xs, color: Colors.textPrimary, fontWeight: Typography.weight.semibold },
+  workerPanelLastSeen: { fontSize: Typography.size.xs, color: Colors.textSecondary, marginTop: 4 },
 });

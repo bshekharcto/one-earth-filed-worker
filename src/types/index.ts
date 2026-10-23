@@ -42,6 +42,7 @@ export interface WorkerPosition {
   isOnline: boolean;
   lastSeenMs: number;   // ms since last update
   isExtrapolated?: boolean;
+  status?: string;      // staff_profiles.status; OFF_DUTY once punched out
 }
 
 export interface VehiclePosition {

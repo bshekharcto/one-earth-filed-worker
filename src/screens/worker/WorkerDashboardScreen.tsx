@@ -161,13 +161,25 @@ export const WorkerDashboardScreen: React.FC<{ onLogout?: () => void }> = ({ onL
                 latitude, longitude, accuracy: accuracy || 10,
                 wardId: user.wardId, zoneId: user.zoneId, batteryPercent: battery,
               };
+              // Stop tracking first: it flushes the buffered GPS points, and
+              // those must reach the server BEFORE the punch-out. Sent after,
+              // they landed on an off-duty worker and made them look live.
+              await stopTracking();
               const net = await NetInfo.fetch();
+              let punched = false;
               if (net.isConnected) {
-                await punchAttendance(punchPayload);
-              } else {
+                try {
+                  // The server tells supervisors this worker is offline.
+                  await punchAttendance(punchPayload);
+                  punched = true;
+                } catch {
+                  // Fall through to the queue: tracking has already stopped,
+                  // so a lost punch-out would leave the shift open server-side.
+                }
+              }
+              if (!punched) {
                 enqueuePunch({ ...punchPayload, timestamp: new Date().toISOString() });
               }
-              await stopTracking();
               setIsSyncing(true);
               await runSync(user.id);
               setIsSyncing(false);
